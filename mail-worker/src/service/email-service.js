@@ -417,9 +417,11 @@ const emailService = {
 		const resendToken = resendTokens[domain];
 		const useCloudflareEmail = !!c.env.email;
 		const brevoKey = c.env.BREVO_API_KEY;
+		const mailjetKey = c.env.MAILJET_API_KEY;
+		const mailjetSecret = c.env.MAILJET_SECRET_KEY;
 
 		//如果接收方存在站外邮箱，又没有发信服务
-		if (!useCloudflareEmail && !resendToken && !brevoKey && !allInternal) {
+		if (!useCloudflareEmail && !resendToken && !brevoKey && !(mailjetKey && mailjetSecret) && !allInternal) {
 			throw new BizError(t('noSendProvider'));
 		}
 
@@ -466,7 +468,7 @@ const emailService = {
 		const separate = params.manyType === 'divide';
 		// sendParams 用于渠道请求，saveParams 保留保存记录所需的账号、权限和附件数据。
 		const context = {
-			separate, allInternal, useCloudflareEmail, resendToken, brevoKey, sendParams,
+			separate, allInternal, useCloudflareEmail, resendToken, brevoKey, mailjetKey, mailjetSecret, sendParams,
 			saveParams: {
 				accountId, userId, name, subject, text, html, ccEmail,
 				sendEmail: accountRow.email,
@@ -482,6 +484,8 @@ const emailService = {
 			deliveries = this.sendInternal(c, context);
 		} else if (useCloudflareEmail) {
 			deliveries = this.sendCloudflare(c, context);
+		} else if (mailjetKey && mailjetSecret) {
+			deliveries = this.sendMailjet(c, context);
 		} else if (brevoKey) {
 			deliveries = this.sendBrevo(c, context);
 		} else {
@@ -677,6 +681,74 @@ const emailService = {
 		}
 
 		return { data: { id: data.messageId } };
+	},
+
+
+	// Mailjet 发送：普通发送一次提交所有收件人，分开发送逐人调用并保存结果。
+	async *sendMailjet(c, { separate, mailjetKey, mailjetSecret, sendParams, saveParams }) {
+		const recipientGroups = separate
+			? sendParams.receiveEmail.map(address => [address])
+			: [sendParams.receiveEmail];
+		let groupIndex = 0;
+		for (const receiveEmail of recipientGroups) {
+			const ccEmail = groupIndex === 0 ? (sendParams.ccEmail || []) : [];
+			let result;
+			try {
+				result = await this.sendByMailjet(mailjetKey, mailjetSecret, { ...sendParams, receiveEmail, ccEmail });
+			} catch (error) {
+				if (!separate) throw error;
+				yield { error: { message: error.message } };
+				return;
+			}
+			const emailResult = await this.saveSentEmail(c, {
+				...saveParams, receiveEmail, ccEmail, providerId: result.data.id
+			});
+			yield { emails: [emailResult] };
+			groupIndex++;
+		}
+	},
+
+	async sendByMailjet(mailjetKey, mailjetSecret, params) {
+		const message = {
+			From: { Email: params.accountEmail, Name: params.name },
+			To: params.receiveEmail.map(address => ({ Email: address })),
+			Subject: params.subject
+		};
+		if (params.ccEmail?.length > 0) {
+			message.Cc = params.ccEmail.map(address => ({ Email: address }));
+		}
+		if (params.html) message.HTMLPart = params.html;
+		if (params.text) message.TextPart = params.text;
+		if (!params.html && !params.text) message.TextPart = '';
+		const attachments = await this.toResendAttachments(params.attachments);
+		if (attachments.length > 0) {
+			message.Attachments = attachments.map(item => ({
+				ContentType: item.contentType || 'application/octet-stream',
+				Filename: item.filename || 'attachment',
+				Base64Content: item.content
+			}));
+		}
+		if (params.sendType === 'reply' && params.messageId) {
+			message.Headers = {
+				'In-Reply-To': params.messageId,
+				'References': params.messageId
+			};
+		}
+		const response = await fetch('https://api.mailjet.com/v3.1/send', {
+			method: 'POST',
+			headers: {
+				'Authorization': 'Basic ' + btoa(`${mailjetKey}:${mailjetSecret}`),
+				'content-type': 'application/json'
+			},
+			body: JSON.stringify({ Messages: [message] })
+		});
+		const data = await response.json().catch(() => ({}));
+		const first = data.Messages?.[0];
+		if (!response.ok || first?.Status !== 'success') {
+			const detail = first?.Errors?.[0]?.ErrorMessage || data.ErrorMessage || `Mailjet send failed (${response.status})`;
+			throw new Error(detail);
+		}
+		return { data: { id: String(first.To?.[0]?.MessageID || first.To?.[0]?.MessageUUID || '') } };
 	},
 
 	// 三个渠道共用的发件记录保存：恢复正文图片 URL、保存附件并更新发送计数。
